@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -25,10 +26,46 @@ var ErrNotFound = errors.New("not found")
 const joulesPerKWh = 3.6e6
 
 type Store struct {
-	db      *sql.DB
+	// db is the one connection everything is written through (and the small reads that follow a write).
+	db *sql.DB
+	// rdb is a few read-only connections for the history reads. SQLite in WAL mode lets them run beside each other and beside the writer, so a
+	// month of figures being added up does not make recording wait, or the other pages' requests.
+	rdb     *sql.DB
 	secrets secretFile
 	// floor is where history starts (see floor.go); nil when it is not cut.
 	floor atomic.Pointer[historyFloor]
+	// rolled is the first hour that is not in the hourly rollup (see rollup.go); every hour before it is. 0 when nothing is rolled up. rollMu is held for
+	// writing while it moves and for reading by anything that writes minutes, so a minute can never land in an hour the rollup has already passed unseen.
+	rolled atomic.Int64
+	rollMu sync.RWMutex
+}
+
+// read is the connection pool for history reads.
+func (s *Store) read() *sql.DB {
+	if s.rdb != nil {
+		return s.rdb
+	}
+	return s.db
+}
+
+// readerPoolSize is how many history reads can run at once.
+const readerPoolSize = 4
+
+// openReader opens the read-only pool on the same file, or nil when that is not possible (the reads then use the one connection).
+func openReader(path string) *sql.DB {
+	if path == "" || strings.HasPrefix(path, ":") || strings.ContainsAny(path, "?#") || strings.HasPrefix(path, "file:") {
+		return nil
+	}
+	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=query_only(1)&_pragma=cache_size(-16384)")
+	if err != nil {
+		return nil
+	}
+	db.SetMaxOpenConns(readerPoolSize)
+	if err := db.Ping(); err != nil {
+		db.Close()
+		return nil
+	}
+	return db
 }
 
 // Open opens (creating it if needed) the database file at path.
@@ -53,15 +90,24 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	st := &Store{db: db, secrets: secretFile{path: filepath.Join(filepath.Dir(path), "secrets.json")}}
+	st := &Store{db: db, rdb: openReader(path), secrets: secretFile{path: filepath.Join(filepath.Dir(path), "secrets.json")}}
 	if err := st.loadFloor(context.Background()); err != nil {
-		_ = db.Close()
+		st.Close()
+		return nil, err
+	}
+	if err := st.loadRollup(context.Background()); err != nil {
+		st.Close()
 		return nil, err
 	}
 	return st, nil
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	if s.rdb != nil {
+		_ = s.rdb.Close()
+	}
+	return s.db.Close()
+}
 
 // renameChannelsToMeters moves a database made when a meter was still called a channel: the table `channels` becomes `meters` and the
 // column `minutes.channel_id` becomes `meter_id`. It runs before anything else, so the CREATE TABLE IF NOT EXISTS below never makes an empty
@@ -164,7 +210,7 @@ CREATE TABLE IF NOT EXISTS meta (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
-INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1');` + pcSchema + computersSchema + groupsSchema + carbonSchema + evSchema + evChargeSchema + gasSchema + dbSizeSchema + outageSchema + dayPriceSchema + alertSchema)
+INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1');` + rollupSchema + pcSchema + computersSchema + groupsSchema + carbonSchema + evSchema + evChargeSchema + gasSchema + dbSizeSchema + outageSchema + dayPriceSchema + alertSchema)
 	if err != nil {
 		return fmt.Errorf("store: migrate: %w", err)
 	}
@@ -447,8 +493,26 @@ func (s *Store) AddMinuteCurrent(ctx context.Context, meterID string, minute tim
 	if seconds <= 0 {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, upsertMinute, meterID, minute.Unix(), avgW, maxW, seconds, nullFloat(maxA), nullFloat(avgA))
-	return err
+	s.rollMu.RLock()
+	defer s.rollMu.RUnlock()
+	at := minute.Unix()
+	if at >= s.rolled.Load() {
+		_, err := s.db.ExecContext(ctx, upsertMinute, meterID, at, avgW, maxW, seconds, nullFloat(maxA), nullFloat(avgA))
+		return err
+	}
+	// A minute in an hour the rollup already has: the hour is made again with it, in the same transaction.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, upsertMinute, meterID, at, avgW, maxW, seconds, nullFloat(maxA), nullFloat(avgA)); err != nil {
+		return err
+	}
+	if err := refreshHour(ctx, tx, meterID, hourFloor(at)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func nullFloat(f *float64) any {
@@ -472,6 +536,9 @@ type MinuteRow struct {
 
 // AddMinutes writes many minutes in one transaction, merging into any minute that already has rows exactly as AddMinute does.
 func (s *Store) AddMinutes(ctx context.Context, rows []MinuteRow) error {
+	s.rollMu.RLock()
+	defer s.rollMu.RUnlock()
+	rolled := s.rolled.Load()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -482,11 +549,28 @@ func (s *Store) AddMinutes(ctx context.Context, rows []MinuteRow) error {
 		return err
 	}
 	defer stmt.Close()
+	type meterHour struct {
+		meter string
+		hour  int64
+	}
+	var late map[meterHour]bool // hours the rollup already has that these minutes land in
 	for _, r := range rows {
 		if r.Seconds <= 0 {
 			continue
 		}
-		if _, err := stmt.ExecContext(ctx, r.MeterID, r.Minute.Unix(), r.AvgW, r.MaxW, r.Seconds, nullFloat(r.MaxA), nullFloat(r.AvgA)); err != nil {
+		at := r.Minute.Unix()
+		if _, err := stmt.ExecContext(ctx, r.MeterID, at, r.AvgW, r.MaxW, r.Seconds, nullFloat(r.MaxA), nullFloat(r.AvgA)); err != nil {
+			return err
+		}
+		if at < rolled {
+			if late == nil {
+				late = map[meterHour]bool{}
+			}
+			late[meterHour{r.MeterID, hourFloor(at)}] = true
+		}
+	}
+	for k := range late {
+		if err := refreshHour(ctx, tx, k.meter, k.hour); err != nil {
 			return err
 		}
 	}
@@ -515,10 +599,15 @@ func (s *Store) FirstMinute(ctx context.Context, meterID string) (time.Time, boo
 	return time.Unix(first.Int64, 0).UTC(), true, nil
 }
 
+// firstDataSQL finds the first recorded minute at or after ?1 with one look per meter and per PC source (the minutes are keyed by who first, so a
+// plain MIN(minute) would read every row).
+const firstDataSQL = `SELECT MIN(m) FROM (SELECT (SELECT MIN(minute) FROM minutes WHERE meter_id = meters.id AND minute >= ?1) AS m FROM meters
+  UNION ALL SELECT (SELECT MIN(minute) FROM pc_minutes WHERE source_id = pc_sources.source_id AND minute >= ?1) FROM pc_sources)`
+
 // FirstData is the first minute anything at all was recorded (a meter's, or a PC's sensors'), or false when nothing was.
 func (s *Store) FirstData(ctx context.Context) (time.Time, bool, error) {
 	var first sql.NullInt64
-	if err := s.db.QueryRowContext(ctx, `SELECT MIN(m) FROM (SELECT MIN(minute) AS m FROM minutes WHERE minute >= ?1 UNION ALL SELECT MIN(minute) FROM pc_minutes WHERE minute >= ?1)`, s.floorUnix()).Scan(&first); err != nil {
+	if err := s.db.QueryRowContext(ctx, firstDataSQL, s.floorUnix()).Scan(&first); err != nil {
 		return time.Time{}, false, err
 	}
 	if !first.Valid {
@@ -532,12 +621,41 @@ func (s *Store) Totals(ctx context.Context, meterID string, from, to time.Time) 
 	from = s.clip(from)
 	var ws, peak, secs float64
 	var amps, low sql.NullFloat64
-	err := s.db.QueryRowContext(ctx, `
+	// take adds one query's answer: the minutes at the ends of the period and the rollup of the hours between give the same figures as the minutes alone.
+	take := func(query string, args ...any) error {
+		var w, p, sc float64
+		var a, l sql.NullFloat64
+		if err := s.read().QueryRowContext(ctx, query, args...).Scan(&w, &p, &sc, &a, &l); err != nil {
+			return err
+		}
+		ws += w
+		peak = maxF(peak, p)
+		secs += sc
+		if a.Valid && (!amps.Valid || a.Float64 > amps.Float64) {
+			amps = a
+		}
+		if l.Valid && (!low.Valid || l.Float64 < low.Float64) {
+			low = l
+		}
+		return nil
+	}
+	raw, midFrom, midTo, rolled := s.split(from.Unix(), to.Unix())
+	if len(raw) == 0 && !rolled {
+		raw = []unixSpan{{from.Unix(), to.Unix()}} // an empty or backwards period: the minutes answer nothing, as always
+	}
+	for _, r := range raw {
+		if err := take(`
 SELECT COALESCE(SUM(avg_w * seconds), 0), COALESCE(MAX(max_w), 0), COALESCE(SUM(seconds), 0), MAX(max_a), MIN(CASE WHEN seconds >= 30 THEN avg_w END)
-FROM minutes WHERE meter_id = ? AND minute >= ? AND minute < ?`,
-		meterID, from.Unix(), to.Unix()).Scan(&ws, &peak, &secs, &amps, &low)
-	if err != nil {
-		return Totals{}, err
+FROM minutes WHERE meter_id = ? AND minute >= ? AND minute < ?`, meterID, r.from, r.to); err != nil {
+			return Totals{}, err
+		}
+	}
+	if rolled {
+		if err := take(`
+SELECT COALESCE(SUM(ws), 0), COALESCE(MAX(max_w), 0), COALESCE(SUM(seconds), 0), MAX(max_a), MIN(min_w)
+FROM minutes_hourly WHERE meter_id = ? AND hour >= ? AND hour < ?`, meterID, midFrom, midTo); err != nil {
+			return Totals{}, err
+		}
 	}
 	t := Totals{KWh: ws / joulesPerKWh, PeakWatts: peak, MonitoredHours: secs / 3600}
 	if amps.Valid {
@@ -557,39 +675,55 @@ type agg struct {
 // Series is a meter's power over [from, to), bucketed. A "day" is a day of loc.
 func (s *Store) Series(ctx context.Context, meterID string, from, to time.Time, bucket model.Bucket, loc *time.Location) ([]model.Point, error) {
 	from = s.clip(from)
-	q := `SELECT minute, avg_w * seconds, max_w, seconds, max_a FROM minutes
-WHERE meter_id = ? AND minute >= ? AND minute < ? ORDER BY minute`
-	if bucket != model.BucketMinute {
-		q = `SELECT (minute / 3600) * 3600, SUM(avg_w * seconds), MAX(max_w), SUM(seconds), MAX(max_a) FROM minutes
-WHERE meter_id = ? AND minute >= ? AND minute < ? GROUP BY 1 ORDER BY 1`
-	}
-	rows, err := s.db.QueryContext(ctx, q, meterID, from.Unix(), to.Unix())
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
 	buckets := map[int64]*agg{}
-	for rows.Next() {
-		var t int64
-		var a agg
-		if err := rows.Scan(&t, &a.ws, &a.max, &a.secs, &a.amps); err != nil {
+	// add reads one query's rows (a time, the energy in watt-seconds, the highest power, the covered seconds, the highest current) into the buckets.
+	add := func(q string, args ...any) error {
+		rows, err := s.read().QueryContext(ctx, q, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var t int64
+			var a agg
+			if err := rows.Scan(&t, &a.ws, &a.max, &a.secs, &a.amps); err != nil {
+				return err
+			}
+			key := bucketStart(time.Unix(t, 0), bucket, loc).Unix()
+			if b := buckets[key]; b != nil {
+				b.ws += a.ws
+				b.secs += a.secs
+				b.max = maxF(b.max, a.max)
+				if a.amps.Valid && (!b.amps.Valid || a.amps.Float64 > b.amps.Float64) {
+					b.amps = a.amps
+				}
+			} else {
+				buckets[key] = &a
+			}
+		}
+		return rows.Err()
+	}
+	if bucket == model.BucketMinute {
+		if err := add(`SELECT minute, avg_w * seconds, max_w, seconds, max_a FROM minutes
+WHERE meter_id = ? AND minute >= ? AND minute < ? ORDER BY minute`, meterID, from.Unix(), to.Unix()); err != nil {
 			return nil, err
 		}
-		key := bucketStart(time.Unix(t, 0), bucket, loc).Unix()
-		if b := buckets[key]; b != nil {
-			b.ws += a.ws
-			b.secs += a.secs
-			b.max = maxF(b.max, a.max)
-			if a.amps.Valid && (!b.amps.Valid || a.amps.Float64 > b.amps.Float64) {
-				b.amps = a.amps
-			}
-		} else {
-			buckets[key] = &a
+	} else {
+		raw, midFrom, midTo, rolled := s.split(from.Unix(), to.Unix())
+		if len(raw) == 0 && !rolled {
+			raw = []unixSpan{{from.Unix(), to.Unix()}}
 		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+		for _, r := range raw {
+			if err := add(`SELECT (minute / 3600) * 3600, SUM(avg_w * seconds), MAX(max_w), SUM(seconds), MAX(max_a) FROM minutes
+WHERE meter_id = ? AND minute >= ? AND minute < ? GROUP BY 1`, meterID, r.from, r.to); err != nil {
+				return nil, err
+			}
+		}
+		if rolled {
+			if err := add(`SELECT hour, ws, max_w, seconds, max_a FROM minutes_hourly WHERE meter_id = ? AND hour >= ? AND hour < ?`, meterID, midFrom, midTo); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	keys := make([]int64, 0, len(buckets))
@@ -685,23 +819,42 @@ func (s *Store) HourlyKWh(ctx context.Context, meterIDs []string, from, to time.
 		return out, nil
 	}
 	marks := strings.TrimSuffix(strings.Repeat("?,", len(meterIDs)), ",")
-	args := make([]any, 0, len(meterIDs)+2)
-	for _, id := range meterIDs {
-		args = append(args, id)
+	// add reads one query's rows (an hour, the energy in watt-seconds) into the answer; the minutes at the ends of the period and the rollup of the hours
+	// between never share an hour.
+	add := func(q string, from, to int64) error {
+		args := make([]any, 0, len(meterIDs)+2)
+		for _, id := range meterIDs {
+			args = append(args, id)
+		}
+		args = append(args, from, to)
+		rows, err := s.read().QueryContext(ctx, strings.Replace(q, "(?)", "("+marks+")", 1), args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var hour int64
+			var ws float64
+			if err := rows.Scan(&hour, &ws); err != nil {
+				return err
+			}
+			out[hour] += ws / joulesPerKWh
+		}
+		return rows.Err()
 	}
-	args = append(args, from.Unix(), to.Unix())
-	rows, err := s.db.QueryContext(ctx, `SELECT (minute / 3600) * 3600, SUM(avg_w * seconds) FROM minutes WHERE meter_id IN (`+marks+`) AND minute >= ? AND minute < ? GROUP BY 1`, args...)
-	if err != nil {
-		return nil, err
+	raw, midFrom, midTo, rolled := s.split(from.Unix(), to.Unix())
+	if len(raw) == 0 && !rolled {
+		raw = []unixSpan{{from.Unix(), to.Unix()}}
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var hour int64
-		var ws float64
-		if err := rows.Scan(&hour, &ws); err != nil {
+	for _, r := range raw {
+		if err := add(`SELECT (minute / 3600) * 3600, SUM(avg_w * seconds) FROM minutes WHERE meter_id IN (?) AND minute >= ? AND minute < ? GROUP BY 1`, r.from, r.to); err != nil {
 			return nil, err
 		}
-		out[hour] = ws / joulesPerKWh
 	}
-	return out, rows.Err()
+	if rolled {
+		if err := add(`SELECT hour, SUM(ws) FROM minutes_hourly WHERE meter_id IN (?) AND hour >= ? AND hour < ? GROUP BY 1`, midFrom, midTo); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }

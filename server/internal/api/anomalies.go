@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"time"
 
 	"github.com/gerp93/KVGuzzler/server/internal/anomaly"
 	"github.com/gerp93/KVGuzzler/server/internal/model"
@@ -62,7 +63,7 @@ func (s *Server) anomalies(w http.ResponseWriter, r *http.Request) {
 		days = n
 	}
 	only := r.URL.Query().Get("meter_id")
-	out, err := s.anomalyDays(r.Context(), days, only)
+	out, err := s.anomaliesCached(r.Context(), days, only)
 	switch {
 	case errors.Is(err, errNoSuchMeter):
 		writeProblem(w, http.StatusNotFound, "unknown_meter", "no such meter")
@@ -74,6 +75,52 @@ func (s *Server) anomalies(w http.ResponseWriter, r *http.Request) {
 }
 
 var errNoSuchMeter = errors.New("no such meter")
+
+// anomaliesFresh is how long an answer is given as it is before a new one is started behind it. The days it judges are complete days, so it only
+// moves when a day ends, or when a price, a bill or where history starts changes (dropCaches).
+const anomaliesFresh = 10 * time.Minute
+
+// anomaliesCached is anomalyDays, kept per question (the number of days and the meter) and refreshed behind the answer (see staleCache).
+func (s *Server) anomaliesCached(ctx context.Context, days int, only string) (*anomalyAnswer, error) {
+	key := strconv.Itoa(days) + "|" + only
+	s.anomalyMu.Lock()
+	if s.anomalyCaches == nil || len(s.anomalyCaches) >= 64 {
+		s.anomalyCaches = map[string]*staleCache[anomalyAnswer]{}
+	}
+	c := s.anomalyCaches[key]
+	if c == nil {
+		c = &staleCache[anomalyAnswer]{}
+		s.anomalyCaches[key] = c
+	}
+	s.anomalyMu.Unlock()
+	return c.get(ctx, s.now, anomaliesFresh, func(ctx context.Context) (*anomalyAnswer, error) {
+		a, err := s.anomalyDays(ctx, days, only)
+		if err != nil {
+			return nil, err
+		}
+		return &a, nil
+	})
+}
+
+// dropCaches forgets the answers that are kept for a while, after something they were made from changed.
+func (s *Server) dropCaches() {
+	s.levelsCache.drop()
+	s.anomalyMu.Lock()
+	defer s.anomalyMu.Unlock()
+	for _, c := range s.anomalyCaches {
+		c.drop()
+	}
+}
+
+// WarmCaches works out the answers the pages ask for first, once at start, so the first visit does not wait for them.
+func (s *Server) WarmCaches(ctx context.Context, logf func(string, ...any)) {
+	if _, err := s.levelsCache.get(ctx, s.now, levelsFresh, s.computeLevels); err != nil && ctx.Err() == nil {
+		logf("warm levels: %v", err)
+	}
+	if _, err := s.anomaliesCached(ctx, defaultAnomalyDays, ""); err != nil && ctx.Err() == nil {
+		logf("warm anomalies: %v", err)
+	}
+}
 
 // anomalyDays finds the unusual days of the last `days` complete days, for the house and every shown meter (or only for the meter `only`).
 func (s *Server) anomalyDays(ctx context.Context, days int, only string) (anomalyAnswer, error) {

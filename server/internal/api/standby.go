@@ -148,20 +148,25 @@ func (s *Server) standby(w http.ResponseWriter, r *http.Request) {
 		c := rates.MoneyFromFloat(watts * baseload.HoursPerYear / 1000).Mul(*rate).String()
 		return &c
 	}
+	var leaves []model.Meter
 	for _, m := range on {
-		if m.Scope == model.ScopeMains || holds[m.ID] {
-			continue
+		if m.Scope != model.ScopeMains && !holds[m.ID] {
+			leaves = append(leaves, m)
 		}
-		cur, err := s.floorOf(r.Context(), []string{m.ID}, out.From, out.To)
-		if err != nil {
-			serverError(w, err)
-			return
+	}
+	curs, prevs := make([]*baseload.Result, len(leaves)), make([]*baseload.Result, len(leaves))
+	if err := parallelDo(r.Context(), len(leaves), func(ctx context.Context, i int) (err error) {
+		if curs[i], err = s.floorOf(ctx, []string{leaves[i].ID}, out.From, out.To); err != nil {
+			return err
 		}
-		prev, err := s.floorOf(r.Context(), []string{m.ID}, out.PrevFrom, out.PrevTo)
-		if err != nil {
-			serverError(w, err)
-			return
-		}
+		prevs[i], err = s.floorOf(ctx, []string{leaves[i].ID}, out.PrevFrom, out.PrevTo)
+		return err
+	}); err != nil {
+		serverError(w, err)
+		return
+	}
+	for i, m := range leaves {
+		cur, prev := curs[i], prevs[i]
 		// Listed when it rests at something worth a line now, or did before (the thing that was unplugged).
 		if (cur == nil || cur.Watts < minBasePartWatts) && (prev == nil || prev.Watts < minBasePartWatts) {
 			continue

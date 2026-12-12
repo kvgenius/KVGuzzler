@@ -34,6 +34,7 @@ func sortedBills(in []rates.Bill) []rates.Bill {
 // putBills replaces the list of bills. When prices come from the bills, the finished days that a new, changed or removed bill covers are priced again
 // (the bill is what sets their price, and correcting a bill is meant to correct them); when they come from anything else, no price changes.
 func (s *Server) putBills(w http.ResponseWriter, r *http.Request) {
+	defer s.dropCaches() // what the kept answers were made from may change
 	var body billsAnswer
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	dec.DisallowUnknownFields()

@@ -62,10 +62,11 @@ type Server struct {
 	firstData    time.Time
 	firstChecked time.Time
 
-	// levelsAnswer caches the meters' resting and working levels (see levels.go) for a few minutes: learning them reads a month of minutes per meter.
-	levelsMu     sync.Mutex
-	levelsAnswer *levelsAnswer
-	levelsAt     time.Time
+	// levelsCache holds the meters' resting and working levels (see levels.go): learning them reads a month of minutes per meter, so a page is given the last
+	// answer at once while a new one is worked out. anomalyCaches does the same for the unusual days, one per question asked (see anomalies.go).
+	levelsCache   staleCache[levelsAnswer]
+	anomalyMu     sync.Mutex
+	anomalyCaches map[string]*staleCache[anomalyAnswer]
 
 	// fordFeed is the one feed that reads the odometer from Ford (see ford.go), made on first use.
 	fordOnce sync.Once
@@ -1487,6 +1488,7 @@ func (s *Server) getRates(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) putRates(w http.ResponseWriter, r *http.Request) {
+	defer s.dropCaches() // what the kept answers were made from may change
 	var cfg rates.Config
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	dec.DisallowUnknownFields()

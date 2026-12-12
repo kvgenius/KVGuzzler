@@ -12,7 +12,7 @@ import (
 // MeterMinutes is every recorded minute of one meter in [from, to), in time order, for finding the times it was working (package runs).
 func (s *Store) MeterMinutes(ctx context.Context, meterID string, from, to time.Time) ([]runs.Point, error) {
 	from = s.clip(from)
-	rows, err := s.db.QueryContext(ctx, `SELECT minute, avg_w, max_w, seconds, avg_a, max_a FROM minutes
+	rows, err := s.read().QueryContext(ctx, `SELECT minute, avg_w, max_w, seconds, avg_a, max_a FROM minutes
 WHERE meter_id = ? AND minute >= ? AND minute < ? ORDER BY minute`, meterID, from.Unix(), to.Unix())
 	if err != nil {
 		return nil, err
@@ -47,13 +47,31 @@ func (s *Store) MinuteWatts(ctx context.Context, meterIDs []string, from, to tim
 	if len(meterIDs) == 0 {
 		return nil, nil
 	}
+	if len(meterIDs) == 1 {
+		// One meter has nothing to add up, and its minutes already come in time order.
+		rows, err := s.read().QueryContext(ctx, `SELECT avg_w FROM minutes WHERE meter_id = ? AND minute >= ? AND minute < ? AND seconds >= 30 ORDER BY minute`,
+			meterIDs[0], from.Unix(), to.Unix())
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var out []float64
+		for rows.Next() {
+			var w float64
+			if err := rows.Scan(&w); err != nil {
+				return nil, err
+			}
+			out = append(out, w)
+		}
+		return out, rows.Err()
+	}
 	marks := strings.TrimSuffix(strings.Repeat("?,", len(meterIDs)), ",")
 	args := make([]any, 0, len(meterIDs)+3)
 	for _, id := range meterIDs {
 		args = append(args, id)
 	}
 	args = append(args, from.Unix(), to.Unix(), len(meterIDs))
-	rows, err := s.db.QueryContext(ctx, `SELECT SUM(avg_w) FROM minutes
+	rows, err := s.read().QueryContext(ctx, `SELECT SUM(avg_w) FROM minutes
 WHERE meter_id IN (`+marks+`) AND minute >= ? AND minute < ? AND seconds >= 30
 GROUP BY minute HAVING COUNT(*) = ? ORDER BY minute`, args...)
 	if err != nil {
@@ -85,7 +103,7 @@ func (s *Store) LowestMinuteWatts(ctx context.Context, meterIDs []string, from, 
 	}
 	args = append(args, from.Unix(), to.Unix(), len(meterIDs))
 	var low sql.NullFloat64
-	err := s.db.QueryRowContext(ctx, `SELECT MIN(w) FROM (SELECT SUM(avg_w) AS w FROM minutes
+	err := s.read().QueryRowContext(ctx, `SELECT MIN(w) FROM (SELECT SUM(avg_w) AS w FROM minutes
 WHERE meter_id IN (`+marks+`) AND minute >= ? AND minute < ? AND seconds >= 30
 GROUP BY minute HAVING COUNT(*) = ?)`, args...).Scan(&low)
 	if err != nil || !low.Valid {

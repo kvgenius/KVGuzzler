@@ -157,6 +157,7 @@ type repriceAnswer struct {
 // reprice shows what pricing the finished days in a range from the current settings would change, and with apply does it. It is the only thing that
 // changes the price of a day that is over (besides a bill entered while prices come from bills).
 func (s *Server) reprice(w http.ResponseWriter, r *http.Request) {
+	defer s.dropCaches() // what the kept answers were made from may change
 	var b repriceBody
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10))
 	dec.DisallowUnknownFields()

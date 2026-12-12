@@ -94,7 +94,7 @@ func (s *Store) floorDay() string {
 // FirstDataEver is the first minute anything was recorded whatever the cutoff says, or false when nothing was.
 func (s *Store) FirstDataEver(ctx context.Context) (time.Time, bool, error) {
 	var first sql.NullInt64
-	if err := s.db.QueryRowContext(ctx, `SELECT MIN(m) FROM (SELECT MIN(minute) AS m FROM minutes UNION ALL SELECT MIN(minute) FROM pc_minutes)`).Scan(&first); err != nil {
+	if err := s.db.QueryRowContext(ctx, firstDataSQL, 0).Scan(&first); err != nil {
 		return time.Time{}, false, err
 	}
 	if !first.Valid {

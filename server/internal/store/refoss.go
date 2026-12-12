@@ -143,6 +143,8 @@ func (s *Store) setPair(ctx context.Context, c model.Meter, with *string) error 
 // highest power of a minute is the two added, an upper bound as everywhere else for two legs, but the highest current is the larger of the two: one breaker carries the same current in both legs, so amps are never added. The leg's own rows are removed so that pairing
 // again later cannot add them a second time.
 func (s *Store) mergeLegHistory(ctx context.Context, ownerID, legID string) error {
+	s.rollMu.Lock() // the hourly rollup of both meters is made again below, and nothing may write minutes meanwhile
+	defer s.rollMu.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -161,6 +163,12 @@ ON CONFLICT(meter_id, minute) DO UPDATE SET
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM minutes WHERE meter_id = ?`, legID); err != nil {
 		return err
+	}
+	rolled := s.rolled.Load()
+	for _, id := range []string{ownerID, legID} {
+		if err := rebuildMeterRollup(ctx, tx, id, rolled); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

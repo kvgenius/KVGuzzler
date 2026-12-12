@@ -40,6 +40,7 @@ func (s *Server) getHistoryStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) putHistoryStart(w http.ResponseWriter, r *http.Request) {
+	defer s.dropCaches() // what the kept answers were made from may change
 	var body struct {
 		Day string `json:"day"`
 	}
@@ -67,6 +68,7 @@ func (s *Server) putHistoryStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) deleteHistoryStart(w http.ResponseWriter, r *http.Request) {
+	defer s.dropCaches() // what the kept answers were made from may change
 	if err := s.Store.SetHistoryStart(r.Context(), "", time.Time{}); err != nil {
 		serverError(w, err)
 		return

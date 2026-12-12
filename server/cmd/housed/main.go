@@ -95,6 +95,8 @@ func run(listen, dataDir string, simulate bool, simDays int, loc *time.Location)
 	if err := apiServer.MigrateOdometerDays(ctx); err != nil {
 		log.Printf("odometer readings: %v", err)
 	}
+	go st.RunRollup(ctx, log.Printf)
+	go apiServer.WarmCaches(ctx, log.Printf)
 	go apiServer.RunPriceFreeze(ctx, log.Printf)
 	go apiServer.RunAlerts(ctx, log.Printf)
 	go apiServer.RunRatesRefresh(ctx, time.Hour, log.Printf)

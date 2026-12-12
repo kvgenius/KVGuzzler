@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"time"
 
@@ -31,25 +32,27 @@ type levelsAnswer struct {
 // levels says, for every meter that has enough history, what it draws at rest and what level counts as working, so a table of live readings can
 // show which meters are working right now. The same level the runs use. Each meter's own, never added to anything.
 func (s *Server) levels(w http.ResponseWriter, r *http.Request) {
-	s.levelsMu.Lock()
-	defer s.levelsMu.Unlock()
-	if s.levelsAnswer != nil && s.now().Sub(s.levelsAt) < levelsFresh {
-		writeJSON(w, http.StatusOK, s.levelsAnswer)
-		return
-	}
-	on, _, err := s.enabledMeters(r.Context())
+	out, err := s.levelsCache.get(r.Context(), s.now, levelsFresh, s.computeLevels)
 	if err != nil {
 		serverError(w, err)
 		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// computeLevels learns every meter's levels from its last month of minutes.
+func (s *Server) computeLevels(ctx context.Context) (*levelsAnswer, error) {
+	on, _, err := s.enabledMeters(ctx)
+	if err != nil {
+		return nil, err
 	}
 	to := s.now().UTC().Truncate(time.Minute)
 	from := to.Add(-levelsLookback)
 	out := &levelsAnswer{Meters: []meterLevels{}, From: from, To: to}
 	for _, m := range on {
-		points, err := s.Store.MeterMinutes(r.Context(), m.ID, from, to)
+		points, err := s.Store.MeterMinutes(ctx, m.ID, from, to)
 		if err != nil {
-			serverError(w, err)
-			return
+			return nil, err
 		}
 		l, ok := runs.LevelsOf(points)
 		if !ok {
@@ -62,6 +65,5 @@ func (s *Server) levels(w http.ResponseWriter, r *http.Request) {
 		}
 		out.Meters = append(out.Meters, ml)
 	}
-	s.levelsAnswer, s.levelsAt = out, s.now()
-	writeJSON(w, http.StatusOK, out)
+	return out, nil
 }

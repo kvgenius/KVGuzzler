@@ -124,17 +124,29 @@ func (s *Server) baseParts(ctx context.Context, all []model.Meter, from, to time
 			holds[*m.ParentID] = true
 		}
 	}
-	var out []basePart
+	var leaves []model.Meter
 	for _, m := range all {
-		if m.Scope == model.ScopeMains || holds[m.ID] {
-			continue
+		if m.Scope != model.ScopeMains && !holds[m.ID] {
+			leaves = append(leaves, m)
 		}
-		watts, err := s.Store.MinuteWatts(ctx, []string{m.ID}, from, to)
+	}
+	floors := make([]*baseload.Result, len(leaves))
+	if err := parallelDo(ctx, len(leaves), func(ctx context.Context, i int) error {
+		watts, err := s.Store.MinuteWatts(ctx, []string{leaves[i].ID}, from, to)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		res, ok := baseload.Of(watts)
-		if !ok || res.Watts < minBasePartWatts {
+		if res, ok := baseload.Of(watts); ok {
+			floors[i] = &res
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	var out []basePart
+	for i, m := range leaves {
+		res := floors[i]
+		if res == nil || res.Watts < minBasePartWatts {
 			continue
 		}
 		p := basePart{MeterID: m.ID, Label: m.Label, Watts: res.Watts, KWhYear: res.KWhPerYear()}

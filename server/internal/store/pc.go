@@ -213,7 +213,7 @@ func (s *Store) pcSources(ctx context.Context) ([]model.PcSource, error) {
 }
 
 func (s *Store) pcComponents(ctx context.Context, id string, f, t int64) ([]model.PcComponent, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.read().QueryContext(ctx, `
 SELECT name, scope,
        COALESCE(NULLIF(MAX(CASE WHEN kind <> 'other' THEN kind ELSE '' END), ''), 'other'),
        SUM(avg_w * seconds), MAX(max_w), SUM(seconds)
@@ -363,7 +363,7 @@ func (s *Store) PcSeries(ctx context.Context, sourceID string, from, to time.Tim
 	if known == 0 {
 		return nil, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.read().QueryContext(ctx, `
 SELECT scope, name, kind, minute, avg_w * seconds, max_w, seconds FROM pc_minutes
 WHERE source_id = ? AND minute >= ? AND minute < ? AND scope IN ('component', 'wall', 'peripheral') ORDER BY minute`,
 		sourceID, from.Unix(), to.Unix())
@@ -444,7 +444,7 @@ WHERE source_id = ? AND minute >= ? AND minute < ? AND scope IN ('component', 'w
 func (s *Store) PcSensorsKwh(ctx context.Context, sourceID string, from, to time.Time) (float64, error) {
 	from = s.clip(from)
 	var ws sql.NullFloat64
-	err := s.db.QueryRowContext(ctx, `SELECT SUM(avg_w * seconds) FROM pc_minutes WHERE source_id = ? AND scope = 'component' AND minute >= ? AND minute < ?`,
+	err := s.read().QueryRowContext(ctx, `SELECT SUM(avg_w * seconds) FROM pc_minutes WHERE source_id = ? AND scope = 'component' AND minute >= ? AND minute < ?`,
 		sourceID, from.Unix(), to.Unix()).Scan(&ws)
 	if err != nil {
 		return 0, err

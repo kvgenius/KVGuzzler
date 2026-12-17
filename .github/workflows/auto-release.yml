@@ -41,7 +41,7 @@ jobs:
     needs: version
     if: ${{ needs.version.outputs.new_tag != '' }}
     # KVG_Standards has no tags yet, so @main is the documented interim exception.
-    uses: gerp93/KVG_Standards/.github/workflows/release-avalonia.yml@main
+    uses: kvgenius/KVG_Standards/.github/workflows/release-avalonia.yml@main
     with:
       version: ${{ needs.version.outputs.new_tag }}
       app_name: KVGuzzler

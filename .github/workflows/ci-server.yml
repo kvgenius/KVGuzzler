@@ -20,7 +20,7 @@ on:
 
 jobs:
   standard:
-    uses: gerp93/KVG_Standards/.github/workflows/ci-go.yml@main
+    uses: kvgenius/KVG_Standards/.github/workflows/ci-go.yml@main
     with:
       working_directory: server
       go_version: '1.25'

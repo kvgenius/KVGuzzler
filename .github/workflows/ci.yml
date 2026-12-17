@@ -23,7 +23,7 @@ on:
 
 jobs:
   ci:
-    uses: gerp93/KVG_Standards/.github/workflows/ci-dotnet.yml@main
+    uses: kvgenius/KVG_Standards/.github/workflows/ci-dotnet.yml@main
     with:
       project_path: KVGuzzler.sln
       run_tests: true
